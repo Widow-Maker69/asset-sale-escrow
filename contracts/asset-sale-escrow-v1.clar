@@ -19,6 +19,8 @@
 (define-constant ERR-INVALID-SALE-PRICE (err u507))
 (define-constant ERR-CANNOT-CANCEL (err u508))
 (define-constant ERR-BUYER-IS-SELLER (err u509))
+(define-constant ERR-INSUFFICIENT-BALANCE (err u510))
+(define-constant ERR-INVALID-ARBITER (err u511))
 
 ;;;;;;;;;;;;;;;;;;
 ;; Data Structures ;;
@@ -58,36 +60,37 @@
 ;; @param arbiter: A neutral third party to resolve disputes
 ;; @param sale-price: The agreed sale price in uSTX
 ;; @param asset-identifier: A unique identifier for the asset being sold
-;; @returns (response uint (err uint))
+;; @returns (response uint uint)
 (define-public (initiate-escrow (buyer principal) (arbiter principal) (sale-price uint) (asset-identifier (string-ascii 128)))
-  (begin
+  (let ((new-id (+ (var-get last-escrow-id) u1)))
     (asserts! (> sale-price u0) ERR-INVALID-SALE-PRICE)
     (asserts! (not (is-eq tx-sender buyer)) ERR-BUYER-IS-SELLER)
-    (let ((new-id (+ (var-get last-escrow-id) u1)))
-      (map-set escrows new-id {
-        seller: tx-sender,
-        buyer: buyer,
-        arbiter: arbiter,
-        sale-price: sale-price,
-        asset-identifier: asset-identifier,
-        state: STATE-INITIATED,
-        creation-block: (get-block-info 'burn-block-height u0)
-      })
-      (var-set last-escrow-id new-id)
-      (print { action: "initiate-escrow", id: new-id, seller: tx-sender, buyer: buyer })
-      (ok new-id)
-    )
+    (asserts! (not (is-eq tx-sender arbiter)) ERR-INVALID-ARBITER)
+    (asserts! (not (is-eq buyer arbiter)) ERR-INVALID-ARBITER)
+
+    (map-set escrows new-id {
+      seller: tx-sender,
+      buyer: buyer,
+      arbiter: arbiter,
+      sale-price: sale-price,
+      asset-identifier: asset-identifier,
+      state: STATE-INITIATED,
+      creation-block: block-height
+    })
+    (var-set last-escrow-id new-id)
+    (print { action: "initiate-escrow", id: new-id, seller: tx-sender, buyer: buyer })
+    (ok new-id)
   )
 )
 
 ;; @desc The buyer deposits the sale price into the escrow contract
 ;; @param escrow-id: The ID of the escrow agreement
-;; @returns (response bool (err uint))
+;; @returns (response bool uint)
 (define-public (deposit-funds (escrow-id uint))
   (let ((escrow (unwrap! (map-get? escrows escrow-id) ERR-ESCROW-NOT-FOUND)))
     (asserts! (is-eq tx-sender (get buyer escrow)) ERR-UNAUTHORIZED)
     (asserts! (is-eq (get state escrow) STATE-INITIATED) ERR-INVALID-STATE)
-    (asserts! (is-eq (stx-get-balance tx-sender) (get sale-price escrow)) ERR-INCORRECT-DEPOSIT-AMOUNT)
+    (asserts! (>= (stx-get-balance tx-sender) (get sale-price escrow)) ERR-INSUFFICIENT-BALANCE)
 
     (try! (stx-transfer? (get sale-price escrow) tx-sender (as-contract tx-sender)))
 
@@ -99,7 +102,7 @@
 
 ;; @desc The buyer confirms they have received and accepted the asset
 ;; @param escrow-id: The ID of the escrow agreement
-;; @returns (response bool (err uint))
+;; @returns (response bool uint)
 (define-public (confirm-receipt (escrow-id uint))
   (let ((escrow (unwrap! (map-get? escrows escrow-id) ERR-ESCROW-NOT-FOUND)))
     (asserts! (is-eq tx-sender (get buyer escrow)) ERR-UNAUTHORIZED)
@@ -113,13 +116,13 @@
 
 ;; @desc Releases the funds from escrow to the seller after buyer confirmation
 ;; @param escrow-id: The ID of the escrow agreement
-;; @returns (response bool (err uint))
+;; @returns (response bool uint)
 (define-public (release-funds (escrow-id uint))
   (let ((escrow (unwrap! (map-get? escrows escrow-id) ERR-ESCROW-NOT-FOUND)))
     (asserts! (or (is-eq tx-sender (get seller escrow)) (is-eq tx-sender (get buyer escrow))) ERR-UNAUTHORIZED)
     (asserts! (is-eq (get state escrow) STATE-GOODS-CONFIRMED) ERR-INVALID-STATE)
 
-    (try! (as-contract (stx-transfer? (get sale-price escrow) (as-contract tx-sender) (get seller escrow))))
+    (try! (as-contract (stx-transfer? (get sale-price escrow) tx-sender (get seller escrow))))
 
     (map-set escrows escrow-id (merge escrow { state: STATE-RELEASED }))
     (print { action: "release-funds", escrow-id: escrow-id, to: (get seller escrow) })
@@ -129,7 +132,7 @@
 
 ;; @desc Cancels an agreement before it is funded
 ;; @param escrow-id: The ID of the escrow agreement
-;; @returns (response bool (err uint))
+;; @returns (response bool uint)
 (define-public (cancel-escrow (escrow-id uint))
   (let ((escrow (unwrap! (map-get? escrows escrow-id) ERR-ESCROW-NOT-FOUND)))
     (asserts! (or (is-eq tx-sender (get seller escrow)) (is-eq tx-sender (get buyer escrow))) ERR-UNAUTHORIZED)
@@ -143,7 +146,7 @@
 
 ;; @desc Raises a dispute, locking funds until an arbiter intervenes
 ;; @param escrow-id: The ID of the escrow agreement
-;; @returns (response bool (err uint))
+;; @returns (response bool uint)
 (define-public (raise-dispute (escrow-id uint))
   (let ((escrow (unwrap! (map-get? escrows escrow-id) ERR-ESCROW-NOT-FOUND)))
     (asserts! (or (is-eq tx-sender (get seller escrow)) (is-eq tx-sender (get buyer escrow))) ERR-UNAUTHORIZED)
@@ -158,18 +161,19 @@
 ;; @desc The arbiter resolves a dispute, sending funds to either buyer or seller
 ;; @param escrow-id: The ID of the escrow agreement
 ;; @param release-to-seller: If true, funds go to seller; if false, funds are returned to buyer
-;; @returns (response bool (err uint))
+;; @returns (response bool uint)
 (define-public (resolve-dispute (escrow-id uint) (release-to-seller bool))
-  (let ((escrow (unwrap! (map-get? escrows escrow-id) ERR-ESCROW-NOT-FOUND)))
+  (let (
+    (escrow (unwrap! (map-get? escrows escrow-id) ERR-ESCROW-NOT-FOUND))
+    (recipient (if release-to-seller (get seller escrow) (get buyer escrow)))
+  )
     (asserts! (is-eq tx-sender (get arbiter escrow)) ERR-UNAUTHORIZED)
     (asserts! (is-eq (get state escrow) STATE-DISPUTED) ERR-ESCROW-NOT-IN-DISPUTE)
 
-    (let ((recipient (if release-to-seller (get seller escrow) (get buyer escrow))))
-      (try! (as-contract (stx-transfer? (get sale-price escrow) (as-contract tx-sender) recipient)))
-    )
+    (try! (as-contract (stx-transfer? (get sale-price escrow) tx-sender recipient)))
 
     (map-set escrows escrow-id (merge escrow { state: STATE-RELEASED }))
-    (print { action: "resolve-dispute", escrow-id: escrow-id, arbiter: tx-sender })
+    (print { action: "resolve-dispute", escrow-id: escrow-id, arbiter: tx-sender, recipient: recipient })
     (ok true)
   )
 )
@@ -180,7 +184,13 @@
 
 ;; @desc Retrieves the details of a specific escrow agreement
 ;; @param escrow-id: The ID of the escrow agreement
-;; @returns (optional (tuple ...))
+;; @returns (optional { seller: principal, buyer: principal, arbiter: principal, sale-price: uint, asset-identifier: (string-ascii 128), state: uint, creation-block: uint })
 (define-read-only (get-escrow-details (escrow-id uint))
   (map-get? escrows escrow-id)
+)
+
+;; @desc Gets the current escrow count
+;; @returns uint
+(define-read-only (get-escrow-count)
+  (var-get last-escrow-id)
 )
